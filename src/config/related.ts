@@ -17,6 +17,12 @@ export const RELATED_PROJECTS: RelatedProject[] = [
     favicon: 'https://bgx.itea.dev/favicon.png',
   },
   {
+    name: 'InpaintX',
+    url: 'https://inpaintx.itea.dev/',
+    i18nKey: 'inpaintx',
+    favicon: 'https://inpaintx.itea.dev/favicon.png',
+  },
+  {
     name: 'ImageDash',
     url: 'https://image-dash.itea.dev/',
     i18nKey: 'imageDash',
@@ -27,11 +33,5 @@ export const RELATED_PROJECTS: RelatedProject[] = [
     url: 'https://picnook.itea.dev/',
     i18nKey: 'picnook',
     favicon: 'https://picnook.itea.dev/favicon.png',
-  },
-  {
-    name: 'InpaintX',
-    url: 'https://inpaintx.itea.dev/',
-    i18nKey: 'inpaintx',
-    favicon: 'https://inpaintx.itea.dev/favicon.png',
   },
 ];
