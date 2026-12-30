@@ -11,6 +11,7 @@ import {
   Scale,
   Eraser,
   Images,
+  Paintbrush,
   Wrench,
   RefreshCw,
   Tag,
@@ -70,6 +71,7 @@ const RELATED_ICONS: Record<string, Component> = {
   bgx: Eraser,
   imageDash: Images,
   picnook: Wrench,
+  inpaintx: Paintbrush,
 };
 
 const failedLogos = ref<Record<string, boolean>>({});
