@@ -18,6 +18,7 @@ import {
   Gauge,
   Palette,
 } from 'lucide-vue-next';
+import { LOCALES } from '../locales/i18n';
 import { resetAllSettings, useLocaleStore, useSettingsStore } from '../store/stores';
 import type { ExportMode, LocaleCode } from '../store/stores';
 import type { KeyboardMode, PreviewBackgroundPosition } from '../type';
@@ -242,10 +243,9 @@ function confirmReset() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="zh">中文</SelectItem>
-                <SelectItem value="en">English</SelectItem>
-                <SelectItem value="ja">日本語</SelectItem>
-                <SelectItem value="ru">Русский</SelectItem>
+                <SelectItem v-for="item in LOCALES" :key="item.code" :value="item.code">
+                  {{ item.label }}
+                </SelectItem>
               </SelectContent>
             </Select>
           </div>

@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import { i18n } from '../locales/i18n';
+import { applyDocumentDirection, i18n, LOCALES, type LocaleCode } from '../locales/i18n';
 import type {
   HistoryRecord,
   KeyboardMode,
@@ -25,7 +25,7 @@ import {
 } from '../utils/imageStore';
 import { createThumbnailBlob } from '../utils/thumbnail';
 
-export type LocaleCode = 'en' | 'zh' | 'ja' | 'ru';
+export type { LocaleCode };
 export type ThemeMode = 'light' | 'dark';
 export type ExportMode = 'aggregate' | 'source';
 
@@ -36,9 +36,8 @@ function detectLocale(): LocaleCode {
   const candidates = [navigator.language, ...(navigator.languages ?? [])].filter(Boolean);
   for (const lang of candidates) {
     const lower = lang.toLowerCase();
-    if (lower.startsWith('zh')) return 'zh';
-    if (lower.startsWith('ja')) return 'ja';
-    if (lower.startsWith('ru')) return 'ru';
+    const match = LOCALES.find((locale) => lower.startsWith(locale.code));
+    if (match) return match.code;
   }
   return 'en';
 }
@@ -51,16 +50,12 @@ export const useLocaleStore = defineStore(
     function setLocale(lang: LocaleCode) {
       locale.value = lang;
       i18n.global.locale.value = lang;
+      applyDocumentDirection(lang);
     }
 
     const localeLabel = computed(() => {
-      const labels: Record<string, string> = {
-        en: 'English',
-        zh: '中文',
-        ja: '日本語',
-        ru: 'Русский',
-      };
-      return labels[locale.value] ?? locale.value;
+      const found = LOCALES.find((item) => item.code === locale.value);
+      return found?.label ?? locale.value;
     });
 
     return { locale, setLocale, localeLabel };

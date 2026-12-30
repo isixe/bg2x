@@ -18,19 +18,13 @@ import {
   X,
 } from 'lucide-vue-next';
 import { useModelRequiredToast } from '../composables/useModelRequiredToast';
+import { LOCALES } from '../locales/i18n';
 import { useLocaleStore, useModelCacheStore, useThemeStore } from '../store/stores';
 import type { LocaleCode } from '../store/stores';
 import DropdownMenu from './ui/dropdown-menu/DropdownMenu.vue';
 import DropdownMenuContent from './ui/dropdown-menu/DropdownMenuContent.vue';
 import DropdownMenuItem from './ui/dropdown-menu/DropdownMenuItem.vue';
 import DropdownMenuTrigger from './ui/dropdown-menu/DropdownMenuTrigger.vue';
-
-const LOCALE_OPTIONS: { value: LocaleCode; label: string }[] = [
-  { value: 'en', label: 'English' },
-  { value: 'zh', label: '中文' },
-  { value: 'ja', label: '日本語' },
-  { value: 'ru', label: 'Русский' },
-];
 
 const { t } = useI18n();
 const route = useRoute();
@@ -184,10 +178,10 @@ watch(
           </DropdownMenuTrigger>
           <DropdownMenuContent class="min-w-[8rem]">
             <DropdownMenuItem
-              v-for="opt in LOCALE_OPTIONS"
-              :key="opt.value"
-              :class="{ 'font-semibold text-primary': localeStore.locale === opt.value }"
-              @select="setLocale(opt.value)"
+              v-for="opt in LOCALES"
+              :key="opt.code"
+              :class="{ 'font-semibold text-primary': localeStore.locale === opt.code }"
+              @select="setLocale(opt.code)"
             >
               {{ opt.label }}
             </DropdownMenuItem>
