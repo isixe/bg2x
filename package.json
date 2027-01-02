@@ -17,6 +17,7 @@
     "build": "astro build",
     "preview": "astro preview",
     "astro": "astro",
+    "wasm:prepare": "node scripts/prepare-wasm.mjs",
     "lint": "eslint src/",
     "lint:fix": "eslint src/ --fix",
     "format": "prettier --write src/",

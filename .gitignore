@@ -2,6 +2,9 @@
 dist/
 release/
 
+# Generated gzipped ONNX Runtime wasm (see scripts/prepare-wasm.mjs)
+public/wasm/
+
 # Dependencies
 node_modules/
 package-lock.json

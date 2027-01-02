@@ -104,7 +104,7 @@ let currentJobId: number | null = null;
 let jobChain: Promise<void> = Promise.resolve();
 
 /** ORT WASM binary shared by the pool (fetched once) instead of one fetch per worker. */
-let providedWasmBuffer: SharedArrayBuffer | null = null;
+let providedWasmBuffer: SharedArrayBuffer | ArrayBuffer | null = null;
 let wasmBinaryApplied = false;
 /** Model bytes shared by the pool, keyed by model id — a view over the pool's SAB, not a copy. */
 const providedModelBuffers = new Map<string, Uint8Array>();
@@ -171,9 +171,14 @@ if (!isOrtPthreadWorker) {
 function applyProvidedWasmBinary() {
   if (wasmBinaryApplied || !providedWasmBuffer) return;
   wasmBinaryApplied = true;
+  const wasmEnv = ort.env.wasm as unknown as { wasmBinary?: ArrayBuffer };
+  if (providedWasmBuffer instanceof ArrayBuffer) {
+    wasmEnv.wasmBinary = providedWasmBuffer;
+    return;
+  }
   const bytes = new Uint8Array(providedWasmBuffer.byteLength);
   bytes.set(new Uint8Array(providedWasmBuffer));
-  (ort.env.wasm as unknown as { wasmBinary?: ArrayBuffer }).wasmBinary = bytes.buffer;
+  wasmEnv.wasmBinary = bytes.buffer;
 }
 
 function resetAdapterProbe() {

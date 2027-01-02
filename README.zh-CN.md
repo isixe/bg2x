@@ -91,7 +91,7 @@ pnpm dev
 pnpm build
 ```
 
-生产构建输出到 `./dist/`。
+生产构建输出到 `./dist/`。ONNX Runtime 的 WASM 二进制会在构建/开发时压缩生成到 `public/wasm/ort-wasm-simd-threaded.jsep.wasm.gz`（也可用 `pnpm wasm:prepare` 手动生成），确保单个产物小于 Cloudflare Pages 的 25 MiB 限制；浏览器端通过 `DecompressionStream` 解压使用。
 
 > **部署提示：** WASM 后端使用 `SharedArrayBuffer` 实现多线程，这要求跨源隔离。你的服务器必须发送以下响应头：
 >
