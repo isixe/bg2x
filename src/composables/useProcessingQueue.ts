@@ -20,7 +20,6 @@ import {
   getSessionThreads,
   isSharedMemoryAvailable,
 } from '../config/concurrency';
-import ortWasmUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm?url';
 import {
   createRememberedImageUrl,
   persistImageBlob,
@@ -238,7 +237,7 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
   // SharedArrayBuffer-backed model/WASM bytes, fetched once on the main thread and
   // broadcast by reference so the pool holds one allocation instead of N copies.
   const canShareMemory = isSharedMemoryAvailable();
-  let wasmBuffer: SharedArrayBuffer | null = null;
+  let wasmBuffer: SharedArrayBuffer | ArrayBuffer | null = null;
   let wasmBufferRequest: Promise<void> | null = null;
   const modelBuffers = new Map<string, SharedArrayBuffer>();
 
@@ -953,26 +952,41 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
   }
 
   /**
-   * Fetch the ORT WASM binary once and broadcast it as a SharedArrayBuffer so every
-   * worker compiles from one shared copy instead of fetching its own.
+   * Cloudflare Pages rejects files over 25 MiB, so the ORT wasm binary ships
+   * gzipped under `public/wasm`. Fetch it once, gunzip it, and broadcast it as a
+   * SharedArrayBuffer so every worker compiles from one shared copy. Some hosts
+   * may already decode `.gz` on the fly (Content-Encoding), so only decompress
+   * when the response still carries the gzip magic bytes.
    */
+  async function fetchWasmBytes(): Promise<ArrayBuffer> {
+    const url = `${import.meta.env.BASE_URL}wasm/ort-wasm-simd-threaded.jsep.wasm.gz`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`Failed to fetch WASM binary (${res.status} ${res.statusText})`);
+    }
+    const raw = await res.arrayBuffer();
+    const view = new Uint8Array(raw);
+    if (view.length < 2 || view[0] !== 0x1f || view[1] !== 0x8b) return raw;
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('This browser cannot decompress the gzip-compressed WASM binary');
+    }
+    const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Response(stream).arrayBuffer();
+  }
+
   function ensureWasmBuffer(): Promise<void> {
+    if (wasmBuffer) return Promise.resolve();
     if (wasmBufferRequest) return wasmBufferRequest;
     wasmBufferRequest = (async () => {
-      try {
-        if (!canShareMemory || wasmBuffer) return;
-        const res = await fetch(ortWasmUrl);
-        if (!res.ok) return;
-        const bytes = await res.arrayBuffer();
-        if (disposed) return;
-        const sab = new SharedArrayBuffer(bytes.byteLength);
-        new Uint8Array(sab).set(new Uint8Array(bytes));
-        wasmBuffer = sab;
-        postToWorkers({ type: 'provide-wasm', payload: { buffer: sab } });
-      } catch (err) {
-        console.warn('[pool] WASM share failed:', err);
-      }
-    })();
+      const bytes = await fetchWasmBytes();
+      if (disposed || wasmBuffer) return;
+      const buffer = canShareMemory ? new SharedArrayBuffer(bytes.byteLength) : bytes;
+      if (canShareMemory) new Uint8Array(buffer).set(new Uint8Array(bytes));
+      wasmBuffer = buffer;
+      postToWorkers({ type: 'provide-wasm', payload: { buffer } });
+    })().finally(() => {
+      wasmBufferRequest = null;
+    });
     return wasmBufferRequest;
   }
 

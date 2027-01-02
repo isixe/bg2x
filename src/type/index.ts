@@ -168,10 +168,13 @@ export type ProvideModelMessage = {
   payload: { modelId: string; buffer: SharedArrayBuffer };
 };
 
-/** Share the ORT WASM binary across workers so it is fetched from the network once. */
+/**
+ * Share the ORT WASM binary across workers so it is fetched from the network once.
+ * Falls back to an ArrayBuffer when SharedArrayBuffer is unavailable.
+ */
 export type ProvideWasmMessage = {
   type: 'provide-wasm';
-  payload: { buffer: SharedArrayBuffer };
+  payload: { buffer: SharedArrayBuffer | ArrayBuffer };
 };
 
 export type ProcessMessage = {
