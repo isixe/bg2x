@@ -236,7 +236,14 @@ export type WorkerResponse =
       };
     }
   | { type: 'model-loaded'; payload?: { modelId: string; gpu?: boolean } }
-  | { type: 'gpu-fallback'; payload: { message: string } }
+  | {
+      type: 'gpu-fallback';
+      payload: {
+        message: string;
+        /** The worker's WebGPU device is unusable; only a rebuilt worker can retry GPU. */
+        permanent?: boolean;
+      };
+    }
   /**
    * Emitted when GPU availability changes. `permanent` marks a missing WebGPU
    * environment (no adapter/device) rather than a model-specific fallback that
