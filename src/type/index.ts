@@ -237,8 +237,12 @@ export type WorkerResponse =
     }
   | { type: 'model-loaded'; payload?: { modelId: string; gpu?: boolean } }
   | { type: 'gpu-fallback'; payload: { message: string } }
-  /** Emitted when GPU is unavailable at session-build time, so the pool can drop to CPU mode. */
-  | { type: 'gpu-status'; payload: { active: boolean; reason?: string } }
+  /**
+   * Emitted when GPU availability changes. `permanent` marks a missing WebGPU
+   * environment (no adapter/device) rather than a model-specific fallback that
+   * another model or an explicit retry may recover from.
+   */
+  | { type: 'gpu-status'; payload: { active: boolean; reason?: string; permanent?: boolean } }
   | {
       type: 'complete';
       payload: {

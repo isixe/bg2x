@@ -36,7 +36,7 @@
     "clsx": "^2.1.1",
     "jszip": "^3.10.2",
     "lucide-vue-next": "^1.0.0",
-    "onnxruntime-web": "1.30.0",
+    "onnxruntime-web": "1.24.3",
     "pinia": "^4.0.3",
     "pinia-plugin-persistedstate": "^4.7.1",
     "reka-ui": "^2.10.5",

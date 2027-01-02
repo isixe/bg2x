@@ -48,6 +48,10 @@ function normalizeTileSize(size?: number): number {
 // this window — guards against a dead GPU kernel / lost device that would
 // otherwise leave the promise pending forever.
 const INFER_TIMEOUT_MS = 300_000;
+// Warm-up runs the exact tile shape once before real work; keep it bounded too,
+// otherwise a dead GPU kernel wedges model loading until the main-thread timeout.
+const GPU_WARMUP_TIMEOUT_MS = 60_000;
+const WASM_WARMUP_TIMEOUT_MS = 60_000;
 
 // The stitched native output is one RGBA buffer plus a canvas. Beyond these
 // bounds browsers either refuse the canvas or OOM, so fail with a clear message
@@ -59,6 +63,13 @@ class AbortError extends Error {
   constructor() {
     super('Processing aborted');
     this.name = 'AbortError';
+  }
+}
+
+class TimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TimeoutError';
   }
 }
 
@@ -87,6 +98,8 @@ let sessionStale = false;
 
 /** Set by an `abort` message; checked between tiles so cancellation is prompt. */
 let abortRequested = false;
+/** True while a job is running, so a device-loss callback does not pull the session out from under it. */
+let processing = false;
 
 /**
  * Messages arrive as macrotasks, so an `abort` queued while a tile run blocks
@@ -109,13 +122,15 @@ let wasmBinaryApplied = false;
 /** Model bytes shared by the pool, keyed by model id — a view over the pool's SAB, not a copy. */
 const providedModelBuffers = new Map<string, Uint8Array>();
 
-type GpuDeviceLike = { lost: Promise<{ reason?: string }> };
+type GpuDeviceLike = {
+  lost: Promise<{ reason?: string; message?: string }>;
+  destroy?: () => void;
+};
 type GpuAdapterLike = { requestDevice(): Promise<GpuDeviceLike> };
 /** Memoised adapter probe; failures are not cached because they can be transient. */
 let adapterProbe: Promise<GpuAdapterLike | null> | null = null;
-/** The GPU device handed to ORT; kept so device-loss watching sees the same one. */
+/** The one GPU device handed to ORT; device-loss watching sees that exact device. */
 let gpuDevice: GpuDeviceLike | null = null;
-let deviceMonitorStarted = false;
 /** GPU is skipped until reset when an adapter is missing or this model's GPU session failed. */
 let gpuFailed = false;
 let gpuFailedModelId: string | null = null;
@@ -183,12 +198,30 @@ function applyProvidedWasmBinary() {
 
 function resetAdapterProbe() {
   adapterProbe = null;
+  (ort.env.webgpu as unknown as { adapter?: GpuAdapterLike }).adapter = undefined;
+}
+
+function disposeGpuDevice() {
+  const device = gpuDevice;
   gpuDevice = null;
+  if (!device?.destroy) return;
+  try {
+    device.destroy();
+  } catch {
+    /* device already gone */
+  }
+}
+
+function gpuUnavailableReason(): string {
+  const hasGpuApi = typeof navigator !== 'undefined' && 'gpu' in navigator;
+  return hasGpuApi
+    ? 'WebGPU adapter or device unavailable'
+    : 'WebGPU needs a secure context (localhost or HTTPS)';
 }
 
 async function probeWebGpuAdapter(): Promise<GpuAdapterLike | null> {
   if (adapterProbe) return adapterProbe;
-  adapterProbe = (async () => {
+  const probe = (async () => {
     try {
       const gpu = (
         navigator as unknown as {
@@ -200,66 +233,105 @@ async function probeWebGpuAdapter(): Promise<GpuAdapterLike | null> {
         }
       ).gpu;
       if (!gpu) return null;
-      // ORT picks its own adapter, so this env flag — not an injected device — is
-      // the only way to keep it off the low-power GPU.
-      (
-        ort.env.webgpu as unknown as { powerPreference?: 'low-power' | 'high-performance' }
-      ).powerPreference = 'high-performance';
-      const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
-      if (!adapter) {
-        adapterProbe = null;
-        return null;
-      }
-      if (!gpuDevice) {
-        gpuDevice = await adapter.requestDevice();
-      }
-      return adapter;
+      return (
+        (await gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+        (await gpu.requestAdapter())
+      );
     } catch {
-      adapterProbe = null;
       return null;
     }
   })();
-  return adapterProbe;
+  adapterProbe = probe;
+  const adapter = await probe;
+  if (!adapter && adapterProbe === probe) adapterProbe = null;
+  return adapter;
 }
 
-/** Degrade to WASM the moment the GPU device is lost, so the pool leaves GPU mode. */
-function watchGpuDeviceLoss(adapter: GpuAdapterLike) {
-  if (deviceMonitorStarted) return;
-  deviceMonitorStarted = true;
-  const devicePromise = gpuDevice ? Promise.resolve(gpuDevice) : adapter.requestDevice();
-  devicePromise
-    .then((device) =>
-      device.lost.then((info) => {
-        deviceMonitorStarted = false;
-        gpuDevice = null;
-        if (gpuFailed) return;
+/**
+ * Create (or reuse) the single GPUDevice this worker hands to ORT. Building it
+ * here instead of in a separate probe means device-loss watching observes the
+ * exact device ORT runs on, with no extra device held alive per worker.
+ */
+async function ensureGpuDevice(): Promise<GpuDeviceLike | null> {
+  if (gpuDevice) return gpuDevice;
+  const adapter = await probeWebGpuAdapter();
+  if (!adapter) return null;
+  try {
+    // Keep ORT's own adapter init on the same adapter we picked instead of
+    // letting it issue a second requestAdapter() (which could pick another GPU).
+    const webgpuEnv = ort.env.webgpu as unknown as {
+      adapter?: GpuAdapterLike;
+      powerPreference?: 'low-power' | 'high-performance';
+    };
+    webgpuEnv.powerPreference = 'high-performance';
+    webgpuEnv.adapter = adapter;
+    const device = await adapter.requestDevice();
+    if (gpuDevice) {
+      // Another call won the race while requestDevice() was pending.
+      device.destroy?.();
+      return gpuDevice;
+    }
+    gpuDevice = device;
+    watchGpuDeviceLoss(device);
+    return device;
+  } catch {
+    adapterProbe = null;
+    return null;
+  }
+}
+
+/** Degrade to WASM the moment the GPU device ORT is using is lost. */
+function watchGpuDeviceLoss(device: GpuDeviceLike) {
+  void device.lost
+    .then(async (info) => {
+      if (gpuDevice !== device) return;
+      gpuDevice = null;
+      resetAdapterProbe();
+      const lostModelId = currentModelId;
+      const reason = info?.message ?? info?.reason ?? 'unknown';
+      if (!gpuFailed) {
         gpuFailed = true;
-        postGpuStatus(false, `GPU device lost: ${info.reason ?? 'unknown'}`);
-        void releaseSession();
-      }),
-    )
+        gpuFailedModelId = lostModelId;
+        postGpuStatus(false, `GPU device lost: ${reason}`);
+      }
+      // Leave the session alone while a tile is running: its failure path needs
+      // currentSource/currentGpu to rebuild on WASM and retry the tile.
+      if (!processing) await releaseSession();
+    })
     .catch(() => {
-      deviceMonitorStarted = false;
+      if (gpuDevice === device) {
+        gpuDevice = null;
+        resetAdapterProbe();
+      }
     });
 }
 
-function postGpuStatus(active: boolean, reason?: string) {
+function postGpuStatus(active: boolean, reason?: string, permanent = false) {
   if (!active && reason) console.warn(`[worker] gpu inactive: ${reason}`);
-  self.postMessage({ type: 'gpu-status', payload: { active, reason } });
+  self.postMessage({
+    type: 'gpu-status',
+    payload: { active, reason, permanent: permanent || undefined },
+  });
 }
 
-async function releaseSession() {
-  const previous = session;
-  session = null;
-  currentModelId = null;
-  currentSource = null;
-  currentGpu = false;
-  if (!previous) return;
+async function releaseSessionInstance(target: ort.InferenceSession | null) {
+  if (!target) return;
   try {
-    await previous.release();
+    await target.release();
   } catch {
     /* session already gone */
   }
+}
+
+async function releaseSession(clearSource = true) {
+  const previous = session;
+  session = null;
+  currentGpu = false;
+  if (clearSource) {
+    currentModelId = null;
+    currentSource = null;
+  }
+  await releaseSessionInstance(previous);
 }
 
 /**
@@ -287,51 +359,51 @@ function configureWorker(numThreads: number, gpu?: boolean) {
 }
 
 /**
- * Rebuild the live session from the cached source so a pending thread change
- * lands. Build the replacement before releasing the old one: a failed rebuild
- * keeps the current backend alive, and `sessionStale` stays set to retry.
+ * Rebuild the live session from the cached source so a pending thread/GPU
+ * change lands. The old session is released first: on WebGPU holding two
+ * sessions on the same device can keep the old allocations alive and make the
+ * replacement fail to allocate.
  */
 async function applyPendingThreadChange() {
   if (!sessionStale) return;
+  sessionStale = false;
   const source = currentSource;
-  if (!session || !source) {
-    sessionStale = false;
-    return;
-  }
+  const modelId = currentModelId;
+  if (!source || !modelId) return;
 
-  const previous = session;
-  const wantGpu = currentGpu && wantsGpu;
+  const wantGpu = wantsGpu && !gpuFailed;
+  await releaseSession(false);
+
   let rebuilt: Awaited<ReturnType<typeof createSession>> | null = null;
   let rebuiltGpu = false;
-
-  if (wantGpu) {
-    try {
-      rebuilt = await createSession(source, true);
-      rebuiltGpu = true;
-    } catch {
-      rebuilt = null;
+  try {
+    if (wantGpu) {
+      try {
+        rebuilt = await createSession(source, true);
+        rebuiltGpu = true;
+      } catch (gpuError) {
+        console.warn(`[worker] gpu rebuild failed, falling back to wasm: ${gpuError}`);
+        disposeGpuDevice();
+        gpuFailed = true;
+        gpuFailedModelId = modelId;
+        postGpuStatus(false, String(gpuError));
+      }
     }
-  }
-  if (!rebuilt) {
-    try {
+    if (!rebuilt) {
+      disposeGpuDevice();
       rebuilt = await createSession(source, false);
       rebuiltGpu = false;
-    } catch {
-      rebuilt = null;
     }
+  } catch (error) {
+    sessionStale = true;
+    throw error;
   }
 
-  // Rebuild failed: keep serving from the current session and retry next task.
-  if (!rebuilt) return;
-
-  sessionStale = false;
-  try {
-    await previous.release();
-  } catch {
-    /* session already gone */
-  }
   session = rebuilt;
+  currentSource = source;
+  currentModelId = modelId;
   currentGpu = rebuiltGpu;
+  if (rebuiltGpu) postGpuStatus(true);
 }
 
 function postProgress(
@@ -347,12 +419,21 @@ function postProgress(
 }
 
 async function createSession(source: string | ArrayBuffer | Uint8Array, gpu: boolean) {
-  const executionProviders: ort.InferenceSession.SessionOptions['executionProviders'] =
-    gpu && gpuPreferredLayout
-      ? [{ name: 'webgpu', preferredLayout: gpuPreferredLayout }]
-      : gpu
-        ? ['webgpu']
-        : ['wasm'];
+  let executionProviders: ort.InferenceSession.SessionOptions['executionProviders'];
+  if (gpu) {
+    const device = await ensureGpuDevice();
+    if (!device) throw new Error(gpuUnavailableReason());
+    const provider: { name: 'webgpu'; preferredLayout?: 'NCHW' | 'NHWC'; device: GpuDeviceLike } = {
+      name: 'webgpu',
+      device,
+    };
+    if (gpuPreferredLayout) provider.preferredLayout = gpuPreferredLayout;
+    // Let unsupported nodes fall through to WASM instead of failing the whole
+    // GPU session. The native WebGPU EP supports this partition fallback.
+    executionProviders = [provider, 'wasm'];
+  } else {
+    executionProviders = ['wasm'];
+  }
   const options: ort.InferenceSession.SessionOptions = {
     executionProviders,
     graphOptimizationLevel: 'all',
@@ -372,16 +453,29 @@ async function createSession(source: string | ArrayBuffer | Uint8Array, gpu: boo
  * A freshly created session has not compiled its kernels or materialised its
  * memory arenas yet, so its first run pays that cost on top of a real tile.
  * Burning one dummy tile while the pool is still idle makes the first real tile
- * run at steady-state speed.
+ * run at steady-state speed. Bounded so a dead GPU kernel fails warm-up instead
+ * of blocking model load until the main-thread timeout.
  */
-async function warmupSession(target: Awaited<ReturnType<typeof createSession>>, tileSize: number) {
+async function warmupSession(
+  target: Awaited<ReturnType<typeof createSession>>,
+  tileSize: number,
+  gpu: boolean,
+) {
   const input = new ort.Tensor('float32', new Float32Array(3 * tileSize * tileSize), [
     1,
     3,
     tileSize,
     tileSize,
   ]);
-  await target.run({ [target.inputNames[0]]: input });
+  const timeoutMs = gpu ? (gpuInferTimeoutMs ?? GPU_WARMUP_TIMEOUT_MS) : WASM_WARMUP_TIMEOUT_MS;
+  const run = target.run({ [target.inputNames[0]]: input });
+  // Only dispose once the underlying run actually settles: on a timeout it may
+  // still be reading the input buffer.
+  void run.then(
+    () => (input as unknown as { dispose?: () => void }).dispose?.(),
+    () => (input as unknown as { dispose?: () => void }).dispose?.(),
+  );
+  await withTimeout(run, timeoutMs, 'Model warmup');
 }
 
 async function loadModel(
@@ -407,59 +501,56 @@ async function loadModel(
     // rebuild instead of reusing a session sized for the old tile.
     const desiredTileSize = tileSize != null ? normalizeTileSize(tileSize) : currentTileSize;
 
-    if (sessionStale) {
-      sessionStale = false;
-      if (session) {
-        try {
-          await session.release();
-        } catch {
-          /* session already gone */
-        }
-        session = null;
-        currentModelId = null;
-      }
-    }
-
     // A different model gets a fresh GPU verdict; only this model's failure sticks.
     if (gpuFailedModelId && gpuFailedModelId !== modelId) {
       gpuFailed = false;
       gpuFailedModelId = null;
     }
 
+    const stale = sessionStale;
+    sessionStale = false;
+    // Desired backend after honouring this model's sticky GPU verdict, so an
+    // existing WASM fallback session is reused instead of rebuilt on every load.
+    const desiredGpu = gpu && !gpuFailed;
     if (
+      !stale &&
       session &&
       currentModelId === modelId &&
-      currentGpu === gpu &&
+      currentGpu === desiredGpu &&
       currentTileSize === desiredTileSize
     ) {
-      self.postMessage({ type: 'model-loaded', payload: { modelId, gpu } });
+      if (gpu && !currentGpu) postGpuStatus(false, 'WebGPU unavailable for this model');
+      self.postMessage({ type: 'model-loaded', payload: { modelId, gpu: currentGpu } });
       return;
     }
 
     currentTileSize = desiredTileSize;
+
+    // Release the previous session before creating its replacement: keeping the
+    // old WebGPU session alive doubles VRAM during a model/layout switch and is
+    // a common cause of the next session failing to allocate.
+    if (session) await releaseSession();
 
     postProgress(0, 'Loading model...', undefined, 'session');
 
     const source = providedModelBuffers.get(modelId) ?? modelData;
     if (!source) throw new Error('No model data available');
 
-    // Honour the GPU intent only when a WebGPU adapter is present and this model
-    // has not already failed on it; otherwise build straight on WASM.
+    // Honour the GPU intent only when a WebGPU adapter/device is present and
+    // this model has not already failed on it; otherwise build straight on WASM.
     let effectiveGpu = gpu;
     if (effectiveGpu) {
-      const adapter = await probeWebGpuAdapter();
-      if (!adapter || gpuFailed) {
+      if (gpuFailed) {
         effectiveGpu = false;
-        gpuFailed = true;
-        gpuFailedModelId = modelId;
-        postGpuStatus(
-          false,
-          adapter
-            ? 'WebGPU unavailable for this model'
-            : 'WebGPU needs a secure context (localhost or HTTPS)',
-        );
+        postGpuStatus(false, 'WebGPU unavailable for this model');
       } else {
-        watchGpuDeviceLoss(adapter);
+        const device = await ensureGpuDevice();
+        if (!device) {
+          effectiveGpu = false;
+          gpuFailed = true;
+          gpuFailedModelId = modelId;
+          postGpuStatus(false, gpuUnavailableReason(), true);
+        }
       }
     }
 
@@ -474,12 +565,15 @@ async function loadModel(
       console.warn(`[worker] gpu session failed (${(performance.now() - t0) | 0}ms): ${gpuError}`);
       if (!effectiveGpu) throw gpuError;
       postProgress(0, 'Loading model...', undefined, 'fallback');
-      session = await createSession(source, false);
+      disposeGpuDevice();
       effectiveGpu = false;
       gpuFailed = true;
       gpuFailedModelId = modelId;
       postGpuStatus(false, String(gpuError));
+      session = await createSession(source, false);
     }
+
+    if (!effectiveGpu) disposeGpuDevice();
 
     currentSource = source;
     currentModelId = modelId;
@@ -487,11 +581,33 @@ async function loadModel(
 
     if (warmup && session) {
       try {
-        await warmupSession(session, currentTileSize);
+        await warmupSession(session, currentTileSize, effectiveGpu);
       } catch (warmError) {
         console.warn(`[worker] warmup failed: ${warmError}`);
+        if (effectiveGpu) {
+          const failed = session;
+          session = null;
+          // Destroy the device first: if warm-up timed out on a dead kernel the
+          // pending run may otherwise hold the session's GPU resources.
+          disposeGpuDevice();
+          await releaseSessionInstance(failed);
+          effectiveGpu = false;
+          currentGpu = false;
+          gpuFailed = true;
+          gpuFailedModelId = modelId;
+          postGpuStatus(false, `GPU warmup failed: ${warmError}`);
+          postProgress(0, 'Loading model...', undefined, 'fallback');
+          session = await createSession(source, false);
+          try {
+            await warmupSession(session, currentTileSize, false);
+          } catch (wasmWarmError) {
+            console.warn(`[worker] wasm warmup failed: ${wasmWarmError}`);
+          }
+        }
       }
     }
+
+    if (effectiveGpu) postGpuStatus(true);
 
     console.log(
       `[worker] model loaded in ${(performance.now() - t0).toFixed(0)}ms gpu=${effectiveGpu}`,
@@ -536,14 +652,15 @@ async function processImage(payload: {
   // neutralise its rejection instead of leaving an unhandled promise behind.
   let pending: Promise<Float32Array> | undefined;
 
+  currentJobId = payload.jobId;
+  abortRequested = false;
+  processing = true;
   try {
     await applyPendingThreadChange();
+    if (abortRequested) throw new AbortError();
     if (!session) {
       throw new Error('Model not loaded');
     }
-
-    currentJobId = payload.jobId;
-    abortRequested = false;
 
     // When the requested output is smaller than the model's native scale, shrink
     // each tile right after inference and blend in that smaller space instead of
@@ -717,6 +834,7 @@ async function processImage(payload: {
       });
     }
   } finally {
+    processing = false;
     abortRequested = false;
   }
 }
@@ -725,7 +843,7 @@ async function processImage(payload: {
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`));
+      reject(new TimeoutError(`${label} timed out after ${Math.round(ms / 1000)}s`));
     }, ms);
     promise.then(
       (value) => {
@@ -742,8 +860,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 
 /**
  * Run one tile. If the active session is on GPU and the run throws or fails to
- * settle (lost device / stuck kernel), rebuild the session on WASM and retry the
- * same tile once before surfacing a hard error.
+ * settle (lost device / stuck kernel), retry once on a fresh GPU session when
+ * the failure looks transient, then rebuild on WASM and retry the same tile so
+ * the job still finishes.
  */
 async function runWithFallback(
   inputName: string,
@@ -759,16 +878,60 @@ async function runWithFallback(
     if (abortRequested) throw new AbortError();
     if (!currentGpu || !currentSource) throw error;
 
+    const source = currentSource;
+    const modelId = currentModelId;
+    let lastError: unknown = error;
+    let abandonedGpuSession: ort.InferenceSession | null = null;
+
+    // A thrown error can be transient (one bad allocation/shader); rebuild a
+    // fresh GPU session and retry the tile once. Timeouts usually mean a
+    // deterministic stall for this graph, and a lost device has no GPU left,
+    // so both go straight to the CPU fallback.
+    if (!(error instanceof TimeoutError) && !gpuFailed && gpuDevice) {
+      const old = session;
+      session = null;
+      await releaseSessionInstance(old);
+      let candidate: Awaited<ReturnType<typeof createSession>> | null = null;
+      try {
+        candidate = await createSession(source, true);
+        session = candidate;
+        currentGpu = true;
+        refill();
+        const retry = await timedRun(inputName, tensor, onRun);
+        return retry[outputName].data as Float32Array;
+      } catch (retryError) {
+        if (session === candidate) session = null;
+        abandonedGpuSession = candidate;
+        if (abortRequested) {
+          disposeGpuDevice();
+          await releaseSessionInstance(candidate);
+          throw new AbortError();
+        }
+        lastError = retryError;
+        console.warn(`[worker] gpu tile retry failed: ${retryError}`);
+      }
+    }
+
     self.postMessage({
       type: 'gpu-fallback',
-      payload: { message: `GPU inference failed, falling back to CPU: ${error}` },
+      payload: { message: `GPU inference failed, falling back to CPU: ${lastError}` },
     });
     postProgress(10, 'GPU failed, retrying on CPU...');
 
-    session = await createSession(currentSource, false);
+    const failed = session ?? abandonedGpuSession;
+    session = null;
     currentGpu = false;
+    // Destroying the device first breaks any still-pending GPU run (e.g. after
+    // a timeout) so it cannot hold resources alongside the new WASM session.
+    disposeGpuDevice();
+    await releaseSessionInstance(failed);
     gpuFailed = true;
-    gpuFailedModelId = currentModelId;
+    gpuFailedModelId = modelId;
+
+    session = await createSession(source, false);
+    currentSource = source;
+    currentModelId = modelId;
+    currentGpu = false;
 
     // The aborted GPU run may have partially written to the shared buffer.
     refill();

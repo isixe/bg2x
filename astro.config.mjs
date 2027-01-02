@@ -62,8 +62,15 @@ export default defineConfig({
         },
       },
     },
+    resolve: {
+      alias: {
+        // Use the native WebGPU EP bundle (with Asyncify WASM) instead of the
+        // deprecated JSEP bundle that the package root resolves to.
+        'onnxruntime-web': 'onnxruntime-web/webgpu',
+      },
+    },
     optimizeDeps: {
-      exclude: ['onnxruntime-web']
+      exclude: ['onnxruntime-web', 'onnxruntime-web/webgpu'],
     },
     ssr: {
       // Bundle vue-i18n during SSR so vite `define` values (e.g. __VUE_PROD_DEVTOOLS__)
