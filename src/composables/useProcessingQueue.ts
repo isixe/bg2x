@@ -220,6 +220,7 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
   });
 
   let pendingPoolRebuild = false;
+  let pendingFreshWorkerRestart = false;
   let wakeRunners: (() => void) | null = null;
   let configuredThreads = 0;
 
@@ -316,6 +317,13 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
     stopSlotSmoothing(slot);
     slot.worker.terminate();
     slots.splice(index, 1);
+  }
+
+  /** Remove workers that were kept only to finish an in-flight load/item and are now idle. */
+  function retireIdleSlots() {
+    for (const slot of [...slots]) {
+      if (slot.retiring && !slot.item && !slot.inflightLoad) retireSlot(slot);
+    }
   }
 
   function replaySharedBuffers(worker: Worker) {
@@ -486,7 +494,7 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
           gpuFallback.value = true;
           slot.loadedGpuWanted = false;
           if (options.gpu.value) {
-            autoDisabledGpu = true;
+            autoDisabledGpu = !payload.permanent;
             options.gpu.value = false;
           }
           state.value.status = t('processing.gpuFallback');
@@ -842,10 +850,16 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
   }
 
   function flushPendingPoolRebuild() {
-    if (!pendingPoolRebuild) return;
     if (state.value.isProcessing || slots.some((slot) => slot.inflightLoad)) return;
+    if (!pendingFreshWorkerRestart && !pendingPoolRebuild) return;
+    const restartWorkers = pendingFreshWorkerRestart;
+    pendingFreshWorkerRestart = false;
     pendingPoolRebuild = false;
+    retireIdleSlots();
     resizePool(effectiveConcurrency.value);
+    if (restartWorkers) {
+      for (const slot of slots) restartSlot(slot);
+    }
     void preloadCachedModel();
   }
 
@@ -858,13 +872,29 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
     },
   );
 
-  function invalidateSlotModels() {
+  function invalidateSlotModels(restartWorkers = false) {
     modelLoadedOnce.value = false;
     if (state.value.isProcessing) return;
     state.value.isModelLoaded = false;
-    for (const slot of slots) {
-      slot.loadedModelId = null;
-      slot.loadedGpuWanted = null;
+    if (restartWorkers) {
+      // A worker whose ORT WebGPU device was lost or timed out stops using GPU,
+      // so re-enabling GPU starts each worker with a fresh device.
+      // Wait for an in-flight preload before terminating a worker so its pending
+      // model-load promise settles instead of timing out on a dead worker.
+      if (slots.some((slot) => slot.inflightLoad)) {
+        pendingFreshWorkerRestart = true;
+        return;
+      }
+      // Apply the GPU-mode pool size first: shrinking from WASM concurrency to
+      // one GPU worker should not spawn and preload extra doomed sessions.
+      retireIdleSlots();
+      resizePool(effectiveConcurrency.value);
+      for (const slot of slots) restartSlot(slot);
+    } else {
+      for (const slot of slots) {
+        slot.loadedModelId = null;
+        slot.loadedGpuWanted = null;
+      }
     }
     if (!state.value.items.some((i) => i.status === 'processing')) {
       state.value.status = state.value.items.length > 0 ? 'Ready' : state.value.status;
@@ -895,7 +925,7 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
       gpuFallback.value = false;
       autoDisabledGpu = false;
     }
-    invalidateSlotModels();
+    invalidateSlotModels(enabled);
   });
 
   function onGlobalKeydown(e: KeyboardEvent) {
