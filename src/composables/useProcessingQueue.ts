@@ -148,6 +148,10 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
 
   const gpuSupported = typeof navigator !== 'undefined' && 'gpu' in navigator;
   const gpuFallback = ref(false);
+  // True when a model-specific GPU failure switched the toggle off; switching to
+  // another model restores the user's GPU preference so one bad graph does not
+  // leave GPU disabled for the rest of the session.
+  let autoDisabledGpu = false;
 
   const modelPhase = ref<'downloading' | 'loading' | null>(null);
   const modelLoadStage = ref<ModelLoadStage | null>(null);
@@ -480,17 +484,25 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
 
         case 'gpu-fallback':
           gpuFallback.value = true;
-          options.gpu.value = false;
           slot.loadedGpuWanted = false;
+          if (options.gpu.value) {
+            autoDisabledGpu = true;
+            options.gpu.value = false;
+          }
           state.value.status = t('processing.gpuFallback');
           break;
 
         case 'gpu-status':
           if (payload.active) {
             gpuFallback.value = false;
+            autoDisabledGpu = false;
           } else {
             gpuFallback.value = true;
-            options.gpu.value = false;
+            slot.loadedGpuWanted = false;
+            if (options.gpu.value) {
+              autoDisabledGpu = !payload.permanent;
+              options.gpu.value = false;
+            }
           }
           break;
       }
@@ -868,12 +880,21 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
     () => options.model.value.id,
     () => {
       currentModelBytes.value = options.model.value.sizeMB * 1024 * 1024;
-      invalidateSlotModels();
+      if (autoDisabledGpu && gpuSupported) {
+        autoDisabledGpu = false;
+        gpuFallback.value = false;
+        options.gpu.value = true;
+      } else {
+        invalidateSlotModels();
+      }
     },
   );
 
-  watch(options.gpu, () => {
-    if (options.gpu.value) gpuFallback.value = false;
+  watch(options.gpu, (enabled) => {
+    if (enabled) {
+      gpuFallback.value = false;
+      autoDisabledGpu = false;
+    }
     invalidateSlotModels();
   });
 
@@ -907,7 +928,9 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
   }
 
   /** Reject instead of spinning forever if the worker never replies (deadlock safety net). */
-  const MODEL_LOAD_TIMEOUT_MS = 60_000;
+  // Generous enough to cover a GPU warm-up timeout plus the CPU fallback build
+  // and warm-up so the worker's own fallback still completes before this fires.
+  const MODEL_LOAD_TIMEOUT_MS = 150_000;
 
   function waitForSlotModelLoaded(
     slot: WorkerSlot,
@@ -959,7 +982,7 @@ export function useProcessingQueue(options: UseProcessingQueueOptions) {
    * when the response still carries the gzip magic bytes.
    */
   async function fetchWasmBytes(): Promise<ArrayBuffer> {
-    const url = `${import.meta.env.BASE_URL}wasm/ort-wasm-simd-threaded.jsep.wasm.gz`;
+    const url = `${import.meta.env.BASE_URL}wasm/ort-wasm-simd-threaded.asyncify.wasm.gz`;
     const res = await fetch(url);
     if (!res.ok) {
       throw new Error(`Failed to fetch WASM binary (${res.status} ${res.statusText})`);

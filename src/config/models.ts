@@ -31,8 +31,9 @@ const MODEL_SERIES: Record<ModelGroupId, ModelSeries> = {
         sizeMB: 4.9,
         tileSize: 512,
         wasmExecutionMode: 'parallel',
-        // The WebGPU EP stalls on this graph's final Clip node instead of throwing.
-        gpuProbeTimeoutMs: 20_000,
+        // Give cold shader compilation enough headroom while still bounding a
+        // stall on this graph's final Clip node instead of hanging forever.
+        gpuProbeTimeoutMs: 60_000,
       },
       {
         id: 'real-esrgan-x4plus',

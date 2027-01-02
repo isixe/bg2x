@@ -91,7 +91,7 @@ The application will be available at `http://localhost:4321`.
 pnpm build
 ```
 
-The production build is output to `./dist/`. The ONNX Runtime WASM binary is generated as a gzip file at `public/wasm/ort-wasm-simd-threaded.jsep.wasm.gz` during build/dev (`pnpm wasm:prepare` regenerates it manually), keeping every output file under Cloudflare Pages' 25 MiB limit; the browser decompresses it with `DecompressionStream`.
+The production build is output to `./dist/`. The ONNX Runtime WASM binary is generated as a gzip file at `public/wasm/ort-wasm-simd-threaded.asyncify.wasm.gz` during build/dev (`pnpm wasm:prepare` regenerates it manually), keeping every output file under Cloudflare Pages' 25 MiB limit; the browser decompresses it with `DecompressionStream`.
 
 > **Deployment note:** the WASM backend uses `SharedArrayBuffer` for multithreading, which requires cross-origin isolation. Your host must send:
 >
